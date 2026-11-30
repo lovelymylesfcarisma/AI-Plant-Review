@@ -31,7 +31,6 @@ import {
   Area
 } from 'recharts';
 import { motion, AnimatePresence } from 'motion/react';
-import { GoogleGenAI } from "@google/genai";
 import ReactMarkdown from 'react-markdown';
 import { initializeApp } from 'firebase/app';
 import { getFirestore as getClientFirestore, collection, query, orderBy, limit, onSnapshot, doc, getDocFromServer } from 'firebase/firestore';
@@ -53,15 +52,25 @@ const app = initializeApp(config);
 const databaseId = (import.meta as any).env.VITE_FIREBASE_DATABASE_ID || firebaseConfig.firestoreDatabaseId || '(default)';
 const clientDb = getClientFirestore(app, databaseId);
 
-// Initialize Gemini
-const ai = new GoogleGenAI({ apiKey: process.env.GEMINI_API_KEY });
-
 // Constants for health mapping
 const MOISTURE_THRESHOLDS = {
   CRITICAL_LOW: 20,
   OPTIMAL_MIN: 40,
   OPTIMAL_MAX: 70,
   CRITICAL_HIGH: 90
+};
+
+// Details the robot sends with each photo (soil status, watering, pump time)
+const META_KEYS = ['plant', 'soilStatus', 'soilRaw', 'watered', 'wateringRounds', 'pumpSeconds'] as const;
+function pickMeta(d: any) {
+  const m: any = {};
+  for (const k of META_KEYS) if (d && d[k] !== undefined && d[k] !== null) m[k] = d[k];
+  return Object.keys(m).length ? m : null;
+}
+const SOIL_STYLE: Record<string, string> = {
+  DRY: 'text-orange-400 border-orange-400/30 bg-orange-400/10',
+  DAMP: 'text-accent-green border-accent-green/30 bg-accent-green/10',
+  WET: 'text-sky-400 border-sky-400/30 bg-sky-400/10',
 };
 
 interface SensorReading {
@@ -77,6 +86,7 @@ export default function App() {
   const [remoteImage, setRemoteImage] = useState<string | null>(null);
   const [lastUpdated, setLastUpdated] = useState<number | null>(null);
   const [history, setHistory] = useState<any[]>([]);
+  const [meta, setMeta] = useState<any | null>(null);
   const lastAnalyzedRef = useRef<number | null>(null);
 
   // Connection health check for Firestore
@@ -115,11 +125,13 @@ export default function App() {
             // Clear current analysis so the analyzer triggers for the new image
             setHealthScore(latest.score ?? null);
             setAiReport(latest.analysis ?? null);
+            setMeta(pickMeta(latest));
             return latest.timestamp;
           } else if (latest.timestamp === prev) {
             // It's an update to the CURRENT snapshot (e.g. analysis results saved to DB)
             if (latest.score !== undefined) setHealthScore(latest.score);
             if (latest.analysis !== undefined) setAiReport(latest.analysis);
+            if (pickMeta(latest)) setMeta(pickMeta(latest));
             return prev;
           }
           return prev;
@@ -161,50 +173,25 @@ export default function App() {
     // But if we're explicitly starting a fresh analysis (aiReport is null), that's fine.
 
     try {
-      const response = await ai.models.generateContent({
-        model: "gemini-3-flash-preview",
-        contents: [
-          {
-            inlineData: {
-              data: image,
-              mimeType: "image/jpeg",
-            },
-          },
-          {
-            text: `You are an expert botanist. Analyze this plant from the snapshot provided by the IoT station. 
-            Assess overall health (leaf color, texture, shape). 
-            Provide a health score from 0 to 100 where 100 is perfectly healthy.
-            Format your response as a JSON object with two keys: "score" (number) and "analysis" (markdown string).
-            Identify the plant if possible. Focus strictly on visual health assessment and identifying pests/disease. Do NOT provide care advice.`,
-          },
-        ],
+      // Gemini runs on the server (api/analyze), so no API key is exposed in the browser.
+      const response = await fetch('/api/analyze', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ image }),
       });
-
-      const text = response.text || "";
-      try {
-        const jsonMatch = text.match(/\{[\s\S]*\}/);
-        const data = JSON.parse(jsonMatch ? jsonMatch[0] : text);
-        setHealthScore(data.score);
-        setAiReport(data.analysis);
-
-        // Update persistence
-        // Note: UPLOAD_SECRET won't be available on client automatically unless VITE_
-        // But for local demo/preview it's often set. 
-        // We'll try, but the main thing is updating the local state.
-        await fetch('/api/upload-image', {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({
-            image,
-            secret: (import.meta as any).env.VITE_UPLOAD_SECRET || "Caroline", // Fallback for demo
-            score: data.score,
-            analysis: data.analysis
-          })
-        });
-      } catch (e) {
-        setAiReport(text);
-        setHealthScore(null);
+      if (!response.ok) {
+        let msg = 'AI analysis failed (' + response.status + ').';
+        try { const j = await response.json(); if (j.error) msg = j.error; } catch {}
+        throw new Error(msg);
       }
+      const result = await response.json();
+      const text: string = typeof result.analysis === 'string' ? result.analysis : '';
+
+      // Display Gemini's result in the dashboard.
+      // Do not send UPLOAD_SECRET from the browser: secrets must stay server-side.
+      const data = { score: result.score ?? null, analysis: text };
+      setHealthScore(data.score);
+      setAiReport(data.analysis);
     } catch (err: any) {
       setError(err.message || "AI Analysis failed.");
     } finally {
@@ -281,6 +268,56 @@ export default function App() {
 
         {/* Right Column: Diagnostics (Sidebar) */}
         <aside className="flex flex-col gap-6">
+          {/* Watering Report Card */}
+          <div className="glass-card">
+            <div className="flex items-center justify-between mb-4">
+              <p className="text-[11px] uppercase tracking-[1.5px] text-text-dim">Watering Report</p>
+              <Droplets size={14} className="text-accent-green opacity-60" />
+            </div>
+            {meta ? (
+              <div className="grid grid-cols-2 gap-x-6 gap-y-4 text-sm">
+                {meta.plant !== undefined && (
+                  <div>
+                    <p className="text-[10px] uppercase tracking-wider text-white/40">Plant</p>
+                    <p className="text-lg font-light">{meta.plant}</p>
+                  </div>
+                )}
+                <div>
+                  <p className="text-[10px] uppercase tracking-wider text-white/40">
+                    {meta.watered ? 'Watered at' : 'Checked at'}
+                  </p>
+                  <p className="text-lg font-light">
+                    {lastUpdated ? new Date(lastUpdated).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) : '--'}
+                    <span className="text-xs text-white/40 ml-2">{lastUpdated ? new Date(lastUpdated).toLocaleDateString() : ''}</span>
+                  </p>
+                </div>
+                <div>
+                  <p className="text-[10px] uppercase tracking-wider text-white/40">Soil when found</p>
+                  <span className={`inline-block mt-1 px-3 py-0.5 rounded-full border text-xs font-medium tracking-wider ${SOIL_STYLE[meta.soilStatus] || 'text-white/60 border-white/10 bg-white/5'}`}>
+                    {meta.soilStatus || 'UNKNOWN'}
+                  </span>
+                </div>
+                <div>
+                  <p className="text-[10px] uppercase tracking-wider text-white/40">Result</p>
+                  {meta.watered === true ? (
+                    <p className="text-lg font-light text-accent-green">
+                      Watered{typeof meta.pumpSeconds === 'number' ? ` for ${meta.pumpSeconds.toFixed(1)} s` : ''}
+                    </p>
+                  ) : meta.watered === false ? (
+                    <p className="text-lg font-light text-white/80">Already good, no water needed</p>
+                  ) : (
+                    <p className="text-lg font-light text-white/40">--</p>
+                  )}
+                  {meta.watered === true && meta.wateringRounds !== undefined && (
+                    <p className="text-[10px] text-white/40 mt-0.5">{meta.wateringRounds} round(s)</p>
+                  )}
+                </div>
+              </div>
+            ) : (
+              <p className="text-xs text-white/40">No watering details for this snapshot.</p>
+            )}
+          </div>
+
           {/* Health Score Card */}
           <div className="glass-card">
             <p className="text-[11px] uppercase tracking-[1.5px] text-text-dim mb-4">Vitality Score</p>
@@ -390,6 +427,7 @@ export default function App() {
                 setLastUpdated(item.timestamp);
                 setHealthScore(item.score);
                 setAiReport(item.analysis);
+                setMeta(pickMeta(item));
               }}
             >
               <div className="relative aspect-square rounded-2xl overflow-hidden mb-3">
@@ -406,6 +444,11 @@ export default function App() {
               <p className="text-[9px] text-white/20 mt-0.5">
                 {new Date(item.timestamp).toLocaleDateString()}
               </p>
+              {item.soilStatus && (
+                <p className="text-[9px] mt-1 text-white/50">
+                  {item.plant ? item.plant + ' · ' : ''}{item.soilStatus} · {item.watered ? 'watered' : 'good'}
+                </p>
+              )}
             </motion.div>
           )) : (
             [1, 2, 3, 4, 5].map(i => (
