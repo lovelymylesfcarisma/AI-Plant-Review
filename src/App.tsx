@@ -88,6 +88,8 @@ export default function App() {
   const [history, setHistory] = useState<any[]>([]);
   const [meta, setMeta] = useState<any | null>(null);
   const lastAnalyzedRef = useRef<number | null>(null);
+  // TEMPORARY: used only to test Gemini with a local sample photo.
+  const sampleFileInputRef = useRef<HTMLInputElement>(null);
 
   // Connection health check for Firestore
   useEffect(() => {
@@ -152,6 +154,8 @@ export default function App() {
         setLastUpdated(data.timestamp);
         if (data.score !== undefined) setHealthScore(data.score);
         if (data.analysis !== undefined) setAiReport(data.analysis);
+        // Keep watering details visible when the latest snapshot is loaded by polling.
+        setMeta(pickMeta(data));
       }
     } catch (err) {
       // Background fetch failure is fine
@@ -199,6 +203,47 @@ export default function App() {
     }
   };
 
+  // TEMPORARY TEST: analyze a local JPEG without sending it to the robot upload route
+  // or saving it to Firestore. Remove this handler and its button after testing.
+  const handleSampleImageChange = (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+
+    if (file.type !== 'image/jpeg') {
+      setError('Please choose a JPEG (.jpg or .jpeg) image.');
+      return;
+    }
+
+    if (file.size > 2 * 1024 * 1024) {
+      setError('Please choose a JPEG image smaller than 2 MB.');
+      return;
+    }
+
+    const reader = new FileReader();
+    reader.onload = async () => {
+      const dataUrl = typeof reader.result === 'string' ? reader.result : '';
+      const image = dataUrl.split(',')[1];
+      if (!image) {
+        setError('Could not read the selected image.');
+        return;
+      }
+
+      const sampleTimestamp = Date.now();
+      // Mark this timestamp as handled so the automatic effect does not
+      // send the same sample to Gemini a second time.
+      lastAnalyzedRef.current = sampleTimestamp;
+      setRemoteImage(image);
+      setLastUpdated(sampleTimestamp);
+      setMeta(null);
+      setHealthScore(null);
+      setAiReport(null);
+      await analyzePlant(image);
+    };
+    reader.onerror = () => setError('Could not read the selected image.');
+    reader.readAsDataURL(file);
+  };
+
   // Trigger analysis when a new image is detected that HAS NO analysis yet
   useEffect(() => {
     if (remoteImage && lastUpdated && lastUpdated !== lastAnalyzedRef.current) {
@@ -229,7 +274,23 @@ export default function App() {
           </div>
         </div>
         
-        <div className="flex items-center gap-6">
+        <div className="flex items-center gap-3 md:gap-6">
+          {/* TEMPORARY SAMPLE-IMAGE TEST CONTROL. Remove after testing. */}
+          <input
+            ref={sampleFileInputRef}
+            type="file"
+            accept="image/jpeg,.jpg,.jpeg"
+            className="hidden"
+            onChange={handleSampleImageChange}
+          />
+          <button
+            type="button"
+            onClick={() => sampleFileInputRef.current?.click()}
+            disabled={isAnalyzing}
+            className="px-3 py-2 rounded-xl border border-accent-green/30 bg-accent-green/10 text-accent-green text-[10px] uppercase tracking-wider hover:bg-accent-green/20 disabled:opacity-40 disabled:cursor-not-allowed"
+          >
+            Upload Sample Image
+          </button>
           <div className="flex items-center gap-2 px-3.5 py-1.5 bg-accent-green/5 border border-accent-green/20 rounded-full text-[10px] uppercase tracking-wider text-accent-green">
             <div className={`w-1.5 h-1.5 bg-accent-green rounded-full ${isAnalyzing ? 'animate-ping' : 'animate-pulse'} shadow-[0_0_8px_currentColor]`} />
             {isAnalyzing ? 'Analyzing Morphology...' : 'System Monitor Active'}
@@ -446,7 +507,13 @@ export default function App() {
               </p>
               {item.soilStatus && (
                 <p className="text-[9px] mt-1 text-white/50">
-                  {item.plant ? item.plant + ' · ' : ''}{item.soilStatus} · {item.watered ? 'watered' : 'good'}
+                  {item.plant ? item.plant + ' · ' : ''}{item.soilStatus} · {item.watered === true ? 'watered' : item.watered === false ? 'already good' : 'not recorded'}
+                </p>
+              )}
+              {item.watered === true && (
+                <p className="text-[9px] mt-1 text-white/40">
+                  {typeof item.pumpSeconds === 'number' ? `${item.pumpSeconds.toFixed(1)} sec` : ''}
+                  {item.wateringRounds !== undefined ? ` · ${item.wateringRounds} round(s)` : ''}
                 </p>
               )}
             </motion.div>
