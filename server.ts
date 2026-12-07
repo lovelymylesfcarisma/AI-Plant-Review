@@ -48,7 +48,7 @@ async function startServer() {
 
   // API Route for receiving images from Raspberry Pi
   app.post('/api/upload-image', async (req, res) => {
-    const { image, secret, score, analysis } = req.body;
+    const { image, secret, score, analysis, watered, wateredAt } = req.body;
     
     const expectedSecret = process.env.UPLOAD_SECRET;
     if (!expectedSecret || secret !== expectedSecret) {
@@ -64,12 +64,7 @@ async function startServer() {
 
     try {
       // Save to Firestore
-      await snapshotsCol.add({
-        image,
-        timestamp,
-        score: score || null,
-        analysis: analysis || null
-      });
+     await snapshotsCol.add({ image, timestamp, score: score || null, analysis: analysis || null, watered: typeof watered === 'boolean' ? watered : null, wateredAt: wateredAt || null });
 
       console.log(`[POST] /api/upload-image: Received and saved new snapshot`);
       res.json({ status: 'ok', timestamp });
